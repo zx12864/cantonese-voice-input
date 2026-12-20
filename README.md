@@ -11,9 +11,6 @@
 - **`CantoneseVoiceInput.exe`**（約 200 MB）— 單一執行檔，雙擊即可使用
 - **`README-zh-HK.txt`** — 簡易文字版教學
 
-> 首次開啟時 Windows 可能出現藍色「Windows 已保護您的電腦」提示，按 **「其他資訊」→「仍要執行」** 即可。
-> 程式未經數位簽署，出現這個提示是正常的。
-
 ## 系統需求
 
 - Windows 10 或 Windows 11
@@ -99,3 +96,4 @@
 
 開發者文件（從源碼執行、安裝依賴、重新打包 exe 等）請見 [DEVELOPMENT.md](DEVELOPMENT.md)。
 純文字簡易教學見 [使用說明.txt](使用說明.txt)。
+第三方元件及授權標註見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

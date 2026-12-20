@@ -177,3 +177,7 @@ Remove-Item -Recurse -Force models
 ```
 
 刪除後重新執行安裝步驟即可重新建立環境。
+
+## 第三方元件及授權
+
+本專案使用之第三方套件、模型及授權全文見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 及 `licenses/` 資料夾。新增依賴時請同步更新這兩處。
