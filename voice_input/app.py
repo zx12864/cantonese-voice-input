@@ -1,0 +1,484 @@
+"""應用程式控制器：狀態機、托盤圖示、音效提示與轉寫流程。"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import threading
+import time
+from enum import Enum
+
+import numpy as np
+import pystray
+from PIL import Image, ImageDraw
+
+try:
+    import winsound
+except ImportError:  # 僅 Windows 提供；非 Windows 平台會自動停用音效
+    winsound = None  # type: ignore[assignment]
+
+from .asr import AsrEngine, AsrError
+from .audio import AudioError, AudioRecorder
+from .clipboard import ClipboardError, ClipboardPaster
+from .config import AppConfig, save_hotkey
+from .hotkey import HotkeyError, HotkeyListener
+from .text import HotwordsError, TextProcessor
+
+logger = logging.getLogger(__name__)
+
+_HOTKEY_CHOICES = ("right alt",) + tuple(f"f{i}" for i in range(1, 13))
+
+
+def _hotkey_label(hotkey: str) -> str:
+    return "右 Alt" if hotkey == "right alt" else hotkey.upper()
+
+
+class AppState(Enum):
+    IDLE = "待命"
+    RECORDING = "錄音中"
+    PROCESSING = "轉寫中"
+
+
+_ICON_COLORS = {
+    AppState.IDLE: (37, 99, 235, 255),       # 藍色：待命
+    AppState.RECORDING: (220, 38, 38, 255),  # 紅色：錄音中
+    AppState.PROCESSING: (217, 119, 6, 255), # 橙色：轉寫中
+}
+
+_BEEP_PARAMS = {
+    "start": (880, 80),   # 開始錄音：「叮」
+    "done": (660, 80),    # 上屏完成
+    "short": (440, 60),   # 錄音過短，忽略
+    "error": (300, 180),  # 發生錯誤
+}
+
+
+def _create_icon_image(color: tuple[int, int, int, int]) -> Image.Image:
+    """以 Pillow 動態繪製 64×64 麥克風托盤圖示，免卻額外圖像檔。"""
+    size = 64
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+
+    # 圓形底色
+    draw.ellipse((2, 2, size - 3, size - 3), fill=color)
+    # 麥克風收音頭
+    draw.rounded_rectangle((25, 11, 39, 37), radius=7, fill=(255, 255, 255, 255))
+    # 麥克風支架與底座
+    draw.arc((18, 20, 46, 47), start=0, end=180, fill=(255, 255, 255, 255), width=3)
+    draw.line((32, 47, 32, 54), fill=(255, 255, 255, 255), width=3)
+    draw.line((24, 55, 40, 55), fill=(255, 255, 255, 255), width=3)
+    return image
+
+
+class AppController:
+    """協調全域熱鍵、錄音、CPU 轉寫、文字後處理、剪貼簿上屏及托盤介面。"""
+
+    def __init__(self, config: AppConfig) -> None:
+        self._config = config
+        self._state = AppState.IDLE
+        self._state_lock = threading.Lock()
+        self._tray_lock = threading.Lock()
+        self._shutting_down = False
+        self._fatal_error: str | None = None
+
+        self._sound_enabled = config.sound_enabled
+        self._hotwords_enabled = config.hotwords_enabled
+        self._icon_images = {
+            state: _create_icon_image(color) for state, color in _ICON_COLORS.items()
+        }
+
+        # 先驗證 OpenCC 設定及熱鍵名稱，再載入模型，避免設定錯誤時浪費載入時間。
+        self._processor = TextProcessor(config.opencc_config, config.hotwords_file)
+        self._hotkey = HotkeyListener(
+            config.hotkey,
+            on_press=self._on_hotkey_press,
+            on_release=self._on_hotkey_release,
+        )
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._last_hotwords_signature = self._hotwords_signature()
+
+        # 若模型缺失會拋出 ModelError，由 main.py 顯示下載指引。
+        logger.info("正在載入 SenseVoiceSmall（int8，CPU，%d 執行緒）…", config.num_threads)
+        self._asr = AsrEngine(
+            model_dir=config.model_dir,
+            language=config.language,
+            use_itn=config.use_itn,
+            num_threads=config.num_threads,
+            sample_rate=config.sample_rate,
+        )
+        logger.info("模型載入完成。")
+
+        self._recorder = AudioRecorder(config.sample_rate, config.max_record_seconds)
+        self._recorder.prepare()
+        self._paster = ClipboardPaster(config.paste_delay_ms)
+        self._tray = self._build_tray()
+
+    # ------------------------------------------------------------------
+    # 托盤介面
+    # ------------------------------------------------------------------
+    def _tooltip(self, state: AppState) -> str:
+        return f"廣東話語音輸入｜{state.value}（按住「{self._hotkey.display_name}」說話）"
+
+    def _hotkey_menu_item(self, key: str) -> pystray.MenuItem:
+        def handler(icon: object, item: object) -> None:
+            self._change_hotkey(key)
+
+        return pystray.MenuItem(
+            _hotkey_label(key),
+            handler,
+            checked=lambda item, key=key: self._hotkey.hotkey_name == key,
+            radio=True,
+        )
+
+    def _build_tray(self) -> pystray.Icon:
+        hotkey_menu = pystray.Menu(*[self._hotkey_menu_item(key) for key in _HOTKEY_CHOICES])
+        menu = pystray.Menu(
+            pystray.MenuItem(
+                lambda item: f"狀態：{self._get_state().value}",
+                None,
+                enabled=False,
+            ),
+            pystray.MenuItem(
+                lambda item: f"熱鍵：按住「{self._hotkey.display_name}」說話",
+                hotkey_menu,
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "錯字修正",
+                self._toggle_hotwords,
+                checked=lambda item: self._hotwords_enabled,
+            ),
+            pystray.MenuItem(
+                "提示音效",
+                self._toggle_sound,
+                checked=lambda item: self._sound_enabled,
+            ),
+            pystray.MenuItem("開啟錯字修正檔案", self._open_hotwords_file),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出", self._quit),
+        )
+        return pystray.Icon(
+            "cantonese_voice_input",
+            self._icon_images[AppState.IDLE],
+            self._tooltip(AppState.IDLE),
+            menu,
+        )
+
+    def _get_state(self) -> AppState:
+        with self._state_lock:
+            return self._state
+
+    def _refresh_tray(self) -> None:
+        icon = self._tray
+        if icon is None:
+            return
+        state = self._get_state()
+        try:
+            with self._tray_lock:
+                icon.icon = self._icon_images[state]
+                icon.title = self._tooltip(state)
+                icon.update_menu()
+        except Exception:
+            logger.debug("更新托盤狀態時發生錯誤。", exc_info=True)
+
+    def _refresh_menu(self) -> None:
+        icon = self._tray
+        if icon is None:
+            return
+        try:
+            with self._tray_lock:
+                icon.update_menu()
+        except Exception:
+            logger.debug("更新托盤選單時發生錯誤。", exc_info=True)
+
+    def _notify(self, title: str, message: str) -> None:
+        icon = self._tray
+        if icon is None:
+            return
+        try:
+            icon.notify(message, title)
+        except Exception:
+            logger.debug("無法顯示托盤通知。", exc_info=True)
+
+    def _toggle_hotwords(self, icon: object, item: object) -> None:
+        self._hotwords_enabled = not self._hotwords_enabled
+        logger.info("錯字修正：%s", "開啟" if self._hotwords_enabled else "關閉")
+        self._refresh_menu()
+
+    def _toggle_sound(self, icon: object, item: object) -> None:
+        self._sound_enabled = not self._sound_enabled
+        logger.info("提示音效：%s", "開啟" if self._sound_enabled else "關閉")
+        self._refresh_menu()
+
+    def _change_hotkey(self, hotkey: str) -> None:
+        """即時切換熱鍵並寫回設定檔，毋須重啟程式。"""
+        try:
+            self._hotkey.set_hotkey(hotkey)
+        except HotkeyError as exc:
+            logger.error("更改熱鍵失敗：%s", exc)
+            self._notify("更改熱鍵失敗", str(exc))
+            return
+
+        logger.info("熱鍵已更改：按住「%s」說話。", self._hotkey.display_name)
+        config_path = self._config.config_path
+        if config_path is not None:
+            try:
+                save_hotkey(config_path, self._hotkey.hotkey_name)
+            except Exception as exc:
+                logger.error("儲存熱鍵設定失敗：%s", exc)
+                self._notify("未能儲存設定", f"今次會使用新熱鍵，但重開後未必保留：{exc}")
+        self._refresh_tray()
+        self._notify("熱鍵已更改", f"以後按住「{self._hotkey.display_name}」說話。")
+
+    def _open_hotwords_file(self, icon: object, item: object) -> None:
+        path = self._config.hotwords_file
+        try:
+            if not path.is_file():
+                raise FileNotFoundError(f"找不到檔案：{path}")
+            subprocess.Popen(["notepad.exe", str(path)])
+        except Exception as exc:
+            logger.error("無法開啟錯字修正檔案：%s", exc)
+            self._notify("無法開啟錯字修正檔案", f"{exc}\n檔案位置：{path}")
+            return
+        logger.info("已開啟錯字修正檔案：%s", path)
+        self._notify("錯字修正檔案", "修改後按 Ctrl+S 儲存，新規則會自動生效。")
+
+    def _hotwords_signature(self) -> tuple[int, int] | None:
+        try:
+            stat = self._config.hotwords_file.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def _start_hotwords_watcher(self) -> None:
+        self._last_hotwords_signature = self._hotwords_signature()
+        self._watch_stop.clear()
+        self._watch_thread = threading.Thread(
+            target=self._watch_hotwords_file,
+            name="hotwords-watch",
+            daemon=True,
+        )
+        self._watch_thread.start()
+
+    def _watch_hotwords_file(self) -> None:
+        """定時檢查錯字表是否有改動，用記事本儲存後自動重新載入。"""
+        while not self._watch_stop.wait(1.0):
+            signature = self._hotwords_signature()
+            if signature is None or signature == self._last_hotwords_signature:
+                continue
+            self._last_hotwords_signature = signature
+            try:
+                count = self._processor.reload_hotwords()
+            except HotwordsError as exc:
+                logger.error("重新載入錯字修正失敗：%s", exc)
+                self._notify("錯字修正載入失敗", str(exc))
+                continue
+            logger.info("錯字修正已自動重新載入，共 %d 條規則。", count)
+            self._notify("錯字修正已更新", f"已套用 {count} 條修正規則。")
+
+    def _quit(self, icon: object, item: object) -> None:
+        logger.info("收到退出指令，正在關閉…")
+        self.shutdown()
+
+    def _on_tray_ready(self, icon: pystray.Icon) -> None:
+        """pystray 在圖示就緒後呼叫此函式（於獨立執行緒）。"""
+        try:
+            icon.visible = True
+            self._refresh_tray()
+            self._hotkey.start()
+            logger.info(
+                "全域熱鍵已註冊：按住「%s」說話，放開後自動轉寫及貼上。",
+                self._hotkey.display_name,
+            )
+            if self._processor.hotword_error:
+                self._notify(
+                    "錯字修正載入失敗",
+                    f"已停用錯字修正：{self._processor.hotword_error}",
+                )
+            self._start_hotwords_watcher()
+        except Exception as exc:
+            self._fatal_error = str(exc)
+            logger.error("啟動全域熱鍵失敗：%s", exc)
+            self._notify("啟動失敗", str(exc))
+            self.shutdown()
+
+    # ------------------------------------------------------------------
+    # 音效與狀態
+    # ------------------------------------------------------------------
+    def _beep(self, kind: str) -> None:
+        """以背景執行緒播放簡短提示音，不阻塞錄音或轉寫。"""
+        if not self._sound_enabled or winsound is None:
+            return
+        frequency, duration = _BEEP_PARAMS[kind]
+
+        def play() -> None:
+            try:
+                winsound.Beep(frequency, duration)
+            except Exception:
+                pass
+
+        threading.Thread(target=play, daemon=True, name="beep").start()
+
+    # ------------------------------------------------------------------
+    # 全域熱鍵回呼（Pynput 監聽執行緒）
+    # ------------------------------------------------------------------
+    def _on_hotkey_press(self) -> None:
+        error: AudioError | None = None
+        with self._state_lock:
+            if self._shutting_down or self._state is not AppState.IDLE:
+                # 正在轉寫或已在錄音時，忽略新的按下事件。
+                return
+            try:
+                self._recorder.start()
+            except AudioError as exc:
+                error = exc
+            else:
+                self._state = AppState.RECORDING
+
+        if error is not None:
+            logger.error("%s", error)
+            self._beep("error")
+            self._notify("無法開始錄音", str(error))
+            self._refresh_tray()
+            return
+
+        logger.info("開始錄音…（放開「%s」結束）", self._hotkey.display_name)
+        self._beep("start")
+        self._refresh_tray()
+
+    def _on_hotkey_release(self) -> None:
+        stop_error: Exception | None = None
+        too_short = False
+        duration = 0.0
+        samples = np.empty(0, dtype=np.float32)
+
+        with self._state_lock:
+            if self._shutting_down or self._state is not AppState.RECORDING:
+                return
+            try:
+                samples = self._recorder.stop()
+            except Exception as exc:
+                stop_error = exc
+                self._state = AppState.IDLE
+            else:
+                duration = len(samples) / float(self._config.sample_rate)
+                if duration < self._config.min_record_seconds:
+                    # 按住時間不足 0.4 秒：忽略，不送入模型。
+                    too_short = True
+                    self._state = AppState.IDLE
+                else:
+                    self._state = AppState.PROCESSING
+
+        if stop_error is not None:
+            logger.error("停止錄音失敗：%s", stop_error)
+            self._beep("error")
+            self._notify("錄音失敗", f"停止麥克風時發生錯誤：{stop_error}")
+            self._refresh_tray()
+            return
+
+        if too_short:
+            logger.info(
+                "錄音時間過短（%.2f 秒，少於 %.2f 秒），已忽略。",
+                duration,
+                self._config.min_record_seconds,
+            )
+            self._beep("short")
+            self._refresh_tray()
+            return
+
+        logger.info("錄音結束（%.2f 秒），正在轉寫…", duration)
+        self._refresh_tray()
+        threading.Thread(
+            target=self._transcribe_and_paste,
+            args=(samples,),
+            daemon=True,
+            name="asr-worker",
+        ).start()
+
+    # ------------------------------------------------------------------
+    # 背景轉寫與上屏
+    # ------------------------------------------------------------------
+    def _transcribe_and_paste(self, samples: np.ndarray) -> None:
+        try:
+            started_at = time.perf_counter()
+            raw_text = self._asr.transcribe(samples)
+            text = self._processor.clean(
+                raw_text,
+                apply_hotwords=self._hotwords_enabled,
+            )
+            elapsed = time.perf_counter() - started_at
+
+            if not text:
+                logger.info("未識別到文字（耗時 %.2f 秒），已忽略。", elapsed)
+                return
+
+            logger.info("識別結果（耗時 %.2f 秒）：%s", elapsed, text)
+            if self._shutting_down:
+                return
+
+            try:
+                self._paster.paste_text(text)
+            except ClipboardError as exc:
+                logger.error("自動貼上失敗：%s", exc)
+                logger.error("未能上屏的文字：%s", text)
+                self._beep("error")
+                self._notify("自動貼上失敗", f"{exc}\n文字：{text}")
+            else:
+                self._beep("done")
+                logger.info("已自動貼上到目前視窗。")
+        except AsrError as exc:
+            logger.error("%s", exc)
+            self._beep("error")
+            self._notify("語音識別失敗", str(exc))
+        except Exception as exc:
+            logger.exception("轉寫流程發生未預期錯誤：%s", exc)
+            self._beep("error")
+            self._notify("轉寫失敗", "發生未預期錯誤，詳情請查看終端機訊息。")
+        finally:
+            with self._state_lock:
+                if self._state is AppState.PROCESSING:
+                    self._state = AppState.IDLE
+            if not self._shutting_down:
+                self._refresh_tray()
+
+    # ------------------------------------------------------------------
+    # 啟動與關閉
+    # ------------------------------------------------------------------
+    def run(self) -> bool:
+        """啟動托盤訊息迴圈；正常退出回傳 True，啟動失敗回傳 False。"""
+        logger.info("系統托盤已啟動，右鍵圖示可切換熱鍵／錯字修正／音效或退出。")
+        try:
+            self._tray.run(setup=self._on_tray_ready)
+        finally:
+            if not self._shutting_down:
+                self.shutdown()
+        return self._fatal_error is None
+
+    def shutdown(self) -> None:
+        """停止熱鍵監聽、取消錄音並關閉托盤；可重複呼叫。"""
+        with self._state_lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
+
+        logger.info("正在停止服務…")
+        self._watch_stop.set()
+        watcher = self._watch_thread
+        self._watch_thread = None
+        if watcher is not None:
+            watcher.join(timeout=1.5)
+        try:
+            self._hotkey.stop()
+        except Exception:
+            logger.exception("停止熱鍵監聽時發生錯誤。")
+        try:
+            self._recorder.close()
+        except Exception:
+            logger.exception("關閉麥克風時發生錯誤。")
+        icon = self._tray
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                logger.debug("關閉托盤時發生提示。", exc_info=True)

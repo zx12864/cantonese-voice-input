@@ -1,0 +1,15 @@
+{
+  "hotkey": "right alt",
+  "model_dir": "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+  "language": "yue",
+  "use_itn": true,
+  "num_threads": 4,
+  "sample_rate": 16000,
+  "min_record_seconds": 0.4,
+  "max_record_seconds": 60.0,
+  "paste_delay_ms": 150,
+  "opencc_config": "s2hk",
+  "sound_enabled": true,
+  "hotwords_enabled": true,
+  "hotwords_file": "hotwords.json"
+}
