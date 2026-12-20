@@ -2,6 +2,8 @@
 
 按住熱鍵說話，放開後自動轉成香港繁體文字並貼到游標位置。**完全離線、唔使安裝 Python**，下載一個 exe 雙擊就用得。
 
+> 緣起：開發者實在頂唔順 Windows 嘅廣東話輸入法太爛，所以決定自己開發呢個工具。
+
 ## 下載
 
 到 **[Releases](https://github.com/zx12864/cantonese-voice-input/releases/latest)** 下載：
