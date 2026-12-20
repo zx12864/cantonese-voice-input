@@ -94,6 +94,10 @@
 
 ---
 
+## 授權
+
+本專案源碼以 MIT License 授權，見 [LICENSE](LICENSE)（Copyright © 2026 Fong Ho Tin）。
+第三方元件及模型授權標註見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 開發者文件（從源碼執行、安裝依賴、重新打包 exe 等）請見 [DEVELOPMENT.md](DEVELOPMENT.md)。
 純文字簡易教學見 [使用說明.txt](使用說明.txt)。
-第三方元件及授權標註見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
