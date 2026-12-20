@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import subprocess
 import threading
 import time
 from enum import Enum
@@ -17,11 +16,13 @@ try:
 except ImportError:  # 僅 Windows 提供；非 Windows 平台會自動停用音效
     winsound = None  # type: ignore[assignment]
 
+from . import autostart
 from .asr import AsrEngine, AsrError
-from .audio import AudioError, AudioRecorder
+from .audio import AudioError, AudioRecorder, list_input_devices
 from .clipboard import ClipboardError, ClipboardPaster
-from .config import AppConfig, save_hotkey
+from .config import AppConfig, save_setting
 from .hotkey import HotkeyError, HotkeyListener
+from .hotwords_editor import open_editor
 from .text import HotwordsError, TextProcessor
 
 logger = logging.getLogger(__name__)
@@ -109,9 +110,19 @@ class AppController:
         )
         logger.info("模型載入完成。")
 
-        self._recorder = AudioRecorder(config.sample_rate, config.max_record_seconds)
+        self._recorder = AudioRecorder(
+            config.sample_rate,
+            config.max_record_seconds,
+            config.input_device,
+        )
         self._recorder.prepare()
+        self._input_device_name = self._recorder.device_name
         self._paster = ClipboardPaster(config.paste_delay_ms)
+        try:
+            self._autostart_enabled = autostart.is_enabled()
+        except Exception:
+            self._autostart_enabled = False
+        self._editor_thread: threading.Thread | None = None
         self._tray = self._build_tray()
 
     # ------------------------------------------------------------------
@@ -131,8 +142,29 @@ class AppController:
             radio=True,
         )
 
+    def _microphone_menu_item(self, name: str, label: str) -> pystray.MenuItem:
+        def handler(icon: object, item: object) -> None:
+            self._change_microphone(name)
+
+        return pystray.MenuItem(
+            label,
+            handler,
+            checked=lambda item, name=name: self._input_device_name == name,
+            radio=True,
+        )
+
     def _build_tray(self) -> pystray.Icon:
         hotkey_menu = pystray.Menu(*[self._hotkey_menu_item(key) for key in _HOTKEY_CHOICES])
+
+        microphone_items = [self._microphone_menu_item("", "系統預設")]
+        seen_labels: set[str] = set()
+        for _index, label in list_input_devices():
+            if label in seen_labels:
+                continue
+            seen_labels.add(label)
+            microphone_items.append(self._microphone_menu_item(label, label))
+        microphone_menu = pystray.Menu(*microphone_items)
+
         menu = pystray.Menu(
             pystray.MenuItem(
                 lambda item: f"狀態：{self._get_state().value}",
@@ -142,6 +174,10 @@ class AppController:
             pystray.MenuItem(
                 lambda item: f"熱鍵：按住「{self._hotkey.display_name}」說話",
                 hotkey_menu,
+            ),
+            pystray.MenuItem(
+                lambda item: f"麥克風：{self._input_device_name or '系統預設'}",
+                microphone_menu,
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
@@ -154,7 +190,13 @@ class AppController:
                 self._toggle_sound,
                 checked=lambda item: self._sound_enabled,
             ),
-            pystray.MenuItem("開啟錯字修正檔案", self._open_hotwords_file),
+            pystray.MenuItem("編輯錯字修正表…", self._open_hotwords_editor),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "開機自動啟動",
+                self._toggle_autostart,
+                checked=lambda item: self._autostart_enabled,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出", self._quit),
         )
@@ -224,25 +266,57 @@ class AppController:
         config_path = self._config.config_path
         if config_path is not None:
             try:
-                save_hotkey(config_path, self._hotkey.hotkey_name)
+                save_setting(config_path, "hotkey", self._hotkey.hotkey_name)
             except Exception as exc:
                 logger.error("儲存熱鍵設定失敗：%s", exc)
                 self._notify("未能儲存設定", f"今次會使用新熱鍵，但重開後未必保留：{exc}")
         self._refresh_tray()
         self._notify("熱鍵已更改", f"以後按住「{self._hotkey.display_name}」說話。")
 
-    def _open_hotwords_file(self, icon: object, item: object) -> None:
-        path = self._config.hotwords_file
+    def _change_microphone(self, device_name: str) -> None:
+        """即時切換麥克風並記入設定檔。"""
         try:
-            if not path.is_file():
-                raise FileNotFoundError(f"找不到檔案：{path}")
-            subprocess.Popen(["notepad.exe", str(path)])
-        except Exception as exc:
-            logger.error("無法開啟錯字修正檔案：%s", exc)
-            self._notify("無法開啟錯字修正檔案", f"{exc}\n檔案位置：{path}")
+            self._recorder.set_device(device_name)
+        except AudioError as exc:
+            logger.error("切換麥克風失敗：%s", exc)
+            self._notify("切換麥克風失敗", str(exc))
+            self._refresh_menu()
             return
-        logger.info("已開啟錯字修正檔案：%s", path)
-        self._notify("錯字修正檔案", "修改後按 Ctrl+S 儲存，新規則會自動生效。")
+
+        self._input_device_name = self._recorder.device_name
+        label = self._input_device_name or "系統預設"
+        logger.info("麥克風已切換：%s", label)
+        config_path = self._config.config_path
+        if config_path is not None:
+            try:
+                save_setting(config_path, "input_device", self._input_device_name)
+            except Exception as exc:
+                logger.error("儲存麥克風設定失敗：%s", exc)
+                self._notify("未能儲存設定", f"今次會使用新麥克風，但重開後未必保留：{exc}")
+        self._refresh_tray()
+        self._notify("麥克風已切換", f"已選用：{label}")
+
+    def _toggle_autostart(self, icon: object, item: object) -> None:
+        target = not self._autostart_enabled
+        try:
+            autostart.set_enabled(target)
+        except Exception as exc:
+            logger.error("設定開機自動啟動失敗：%s", exc)
+            self._notify("設定失敗", f"無法更改開機自動啟動：{exc}")
+            return
+        self._autostart_enabled = target
+        logger.info("開機自動啟動：%s", "開啟" if target else "關閉")
+        self._refresh_menu()
+        self._notify("開機自動啟動", "已開啟，下次開機自動常駐。" if target else "已關閉。")
+
+    def _open_hotwords_editor(self, icon: object, item: object) -> None:
+        thread = self._editor_thread
+        if thread is not None and thread.is_alive():
+            self._notify("錯字修正表", "編輯器已經開啟，請在工作列查看該視窗。")
+            return
+        path = self._config.hotwords_file
+        self._editor_thread = open_editor(path)
+        logger.info("已開啟錯字修正表編輯器：%s", path)
 
     def _hotwords_signature(self) -> tuple[int, int] | None:
         try:
@@ -262,7 +336,7 @@ class AppController:
         self._watch_thread.start()
 
     def _watch_hotwords_file(self) -> None:
-        """定時檢查錯字表是否有改動，用記事本儲存後自動重新載入。"""
+        """定時檢查錯字表是否有改動，儲存後自動重新載入。"""
         while not self._watch_stop.wait(1.0):
             signature = self._hotwords_signature()
             if signature is None or signature == self._last_hotwords_signature:

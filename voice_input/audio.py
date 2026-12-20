@@ -15,6 +15,48 @@ class AudioError(Exception):
     """無法開啟或操作麥克風。"""
 
 
+def list_input_devices() -> list[tuple[int, str]]:
+    """列出可選的輸入裝置（每個裝置一次，優先使用 MME 音效 API 避免重複）。"""
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception as exc:
+        logger.debug("列舉麥克風失敗：%s", exc)
+        return []
+
+    for api_name in ("MME", "Windows DirectSound", "Windows WASAPI"):
+        api_index = next(
+            (index for index, api in enumerate(hostapis) if api.get("name") == api_name),
+            None,
+        )
+        if api_index is None:
+            continue
+        result = [
+            (index, str(device.get("name", f"裝置 {index}")))
+            for index, device in enumerate(devices)
+            if device.get("max_input_channels", 0) > 0 and device.get("hostapi") == api_index
+        ]
+        if result:
+            return result
+
+    return [
+        (index, str(device.get("name", f"裝置 {index}")))
+        for index, device in enumerate(devices)
+        if device.get("max_input_channels", 0) > 0
+    ]
+
+
+def resolve_input_device(name: str) -> int | None:
+    """把麥克風名稱解析為索引；空字串代表系統預設，找不到時拋出 AudioError。"""
+    name = (name or "").strip()
+    if not name:
+        return None
+    for index, label in list_input_devices():
+        if label == name:
+            return index
+    raise AudioError(f"找不到麥克風「{name}」，可能已拔除或停用。")
+
+
 class AudioRecorder:
     """維持一條 16 kHz 單聲道 float32 麥克風串流，按住時收集音訊，放開時取出。
 
@@ -23,7 +65,7 @@ class AudioRecorder:
     不會被複製、儲存或傳送；只有開始錄音後才會收集。
     """
 
-    def __init__(self, sample_rate: int, max_seconds: float) -> None:
+    def __init__(self, sample_rate: int, max_seconds: float, input_device: str = "") -> None:
         self._sample_rate = sample_rate
         self._max_samples = max(1, int(sample_rate * max_seconds))
         self._frames: list[np.ndarray] = []
@@ -33,6 +75,41 @@ class AudioRecorder:
         self._stream_lock = threading.Lock()
         self._stream: sd.InputStream | None = None
         self._status_warned = False
+        self._input_device_name = (input_device or "").strip()
+        try:
+            self._device_index = resolve_input_device(self._input_device_name)
+        except AudioError as exc:
+            logger.warning("設定的麥克風不可用，改用系統預設：%s", exc)
+            self._input_device_name = ""
+            self._device_index = None
+
+    @property
+    def device_name(self) -> str:
+        return self._input_device_name
+
+    def set_device(self, name: str) -> None:
+        """切換麥克風並重新開啟串流；失敗時還原原本裝置並拋出 AudioError。"""
+        name = (name or "").strip()
+        with self._lock:
+            if self._recording:
+                raise AudioError("錄音中不能切換麥克風，請放開熱鍵後再試。")
+        new_index = resolve_input_device(name)
+        with self._stream_lock:
+            self._close_stream_locked()
+            old_index = self._device_index
+            old_name = self._input_device_name
+            self._device_index = new_index
+            try:
+                self._open_stream_locked()
+            except AudioError:
+                self._device_index = old_index
+                self._input_device_name = old_name
+                try:
+                    self._open_stream_locked()
+                except AudioError as exc:
+                    logger.debug("還原原本麥克風失敗：%s", exc)
+                raise
+            self._input_device_name = name
 
     @property
     def is_recording(self) -> bool:
@@ -70,6 +147,28 @@ class AudioRecorder:
         except Exception as exc:
             logger.debug("關閉麥克風串流時出現提示：%s", exc)
 
+    def _open_stream_locked(self) -> None:
+        """開啟麥克風串流；呼叫前必須已持有 _stream_lock。"""
+        stream: sd.InputStream | None = None
+        try:
+            # 不固定 blocksize，交由 PortAudio 採用裝置原生緩衝大小，降低啟動延遲。
+            stream = sd.InputStream(
+                samplerate=self._sample_rate,
+                channels=1,
+                dtype="float32",
+                callback=self._callback,
+                device=self._device_index,
+            )
+            stream.start()
+        except Exception as exc:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            raise AudioError(f"無法開啟麥克風：{exc}") from exc
+        self._stream = stream
+
     def _ensure_stream(self) -> None:
         """確保麥克風串流已開啟並在運行；失敗時拋出 AudioError。"""
         with self._stream_lock:
@@ -77,25 +176,7 @@ class AudioRecorder:
                 return
             if self._stream is not None:
                 self._close_stream_locked()
-
-            stream: sd.InputStream | None = None
-            try:
-                # 不固定 blocksize，交由 PortAudio 採用裝置原生緩衝大小，降低啟動延遲。
-                stream = sd.InputStream(
-                    samplerate=self._sample_rate,
-                    channels=1,
-                    dtype="float32",
-                    callback=self._callback,
-                )
-                stream.start()
-            except Exception as exc:
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-                raise AudioError(f"無法開啟麥克風：{exc}") from exc
-            self._stream = stream
+            self._open_stream_locked()
 
     def prepare(self) -> None:
         """在程式啟動時預先開啟麥克風串流；失敗只記錄除錯訊息，不阻止程式啟動。"""

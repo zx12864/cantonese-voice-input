@@ -203,6 +203,11 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="WAV",
         help="不啟動托盤，直接轉寫 16 kHz 單聲道 WAV 檔作測試",
     )
+    parser.add_argument(
+        "--edit-hotwords",
+        action="store_true",
+        help="直接開啟錯字修正表編輯器，關閉後結束（不啟動托盤）",
+    )
     return parser
 
 
@@ -216,6 +221,12 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("設定錯誤：%s", exc)
         _show_message("廣東話語音輸入 - 設定錯誤", f"設定錯誤：{exc}")
         return 2
+
+    if args.edit_hotwords:
+        from voice_input.hotwords_editor import run_editor
+
+        run_editor(config.hotwords_file)
+        return 0
 
     if args.test_wav is not None:
         return _run_test_wav(config, args.test_wav)

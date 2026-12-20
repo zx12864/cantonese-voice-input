@@ -49,6 +49,7 @@ DEFAULTS: dict[str, Any] = {
     "sound_enabled": True,
     "hotwords_enabled": True,
     "hotwords_file": "hotwords.json",
+    "input_device": "",
 }
 
 
@@ -73,6 +74,7 @@ class AppConfig:
     sound_enabled: bool
     hotwords_enabled: bool
     hotwords_file: Path
+    input_device: str = ""
     config_path: Path | None = None
 
 
@@ -80,6 +82,15 @@ def _require_str(data: dict[str, Any], key: str) -> str:
     value = data.get(key, DEFAULTS[key])
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"設定項目「{key}」必須是非空字串。")
+    return value.strip()
+
+
+def _optional_str(data: dict[str, Any], key: str) -> str:
+    value = data.get(key, DEFAULTS[key])
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ConfigError(f"設定項目「{key}」必須是字串或 null。")
     return value.strip()
 
 
@@ -199,17 +210,18 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         sound_enabled=_require_bool(data, "sound_enabled"),
         hotwords_enabled=_require_bool(data, "hotwords_enabled"),
         hotwords_file=_resolve_path(base_dir, _require_str(data, "hotwords_file")),
+        input_device=_optional_str(data, "input_device"),
         config_path=config_path,
     )
 
 
-def save_hotkey(config_path: Path, hotkey: str) -> None:
-    """只更新設定檔內的 hotkey 欄位，保留其餘設定不變。"""
+def save_setting(config_path: Path, key: str, value: Any) -> None:
+    """只更新設定檔內指定欄位，保留其餘設定不變。"""
     raw_text = config_path.read_text(encoding="utf-8-sig")
     data = json.loads(raw_text)
     if not isinstance(data, dict):
         raise ConfigError("config.json 的最外層必須是 JSON 物件。")
-    data["hotkey"] = hotkey
+    data[key] = value
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n",

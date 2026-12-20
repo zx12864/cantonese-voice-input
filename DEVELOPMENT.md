@@ -9,7 +9,9 @@
 - **香港繁體輸出**：以 `opencc-python-reimplemented` 的 `s2hk` 設定轉換，並清除模型附帶的 `<|yue|>`、`<|NEUTRAL|>` 等標籤。
 - **Push-to-Talk 全域熱鍵**：預設按住右邊 `Alt` 說話，放開後轉寫；可改用 `F1`–`F12`（例如 `f9`），在托盤選單即時切換並自動記住。
 - **自動上屏**：備份目前剪貼簿文字 → 寫入識別結果 → 模擬 `Ctrl+V` → 延遲 150 ms → 還原原本剪貼簿文字。
-- **錯字修正**：以本地 `hotwords.json` 修正常見錯別字及專有名詞，可開關；修改後儲存會自動重新載入。
+- **錯字修正**：以本地 `hotwords.json` 修正常見錯別字及專有名詞，可開關；內建 Tk 圖形化編輯器，修改後儲存會自動重新載入。
+- **麥克風選擇**：托盤子選單可即時切換輸入裝置並記入設定。
+- **開機自動啟動**：托盤勾選項，寫入 HKCU Run 登錄檔。
 - **系統托盤提示**：以圖示顏色（藍／紅／橙）及簡短音效提示待命、錄音、轉寫狀態。
 - **輕量低延遲**：不引入大型框架；轉寫 5 秒音訊在本機約需 0.1–0.3 秒（視 CPU 而定）。
 
@@ -40,6 +42,8 @@ cantonese-voice-input/
 │  ├─ text.py              # 標籤清理、s2hk 轉換、錯字修正
 │  ├─ hotkey.py            # Windows 低階鍵盤鉤子（Push-to-Talk）
 │  ├─ clipboard.py         # 剪貼簿備份、Ctrl+V 模擬、還原
+│  ├─ autostart.py         # 開機自動啟動（HKCU Run 登錄檔）
+│  ├─ hotwords_editor.py   # 錯字修正表 Tk 圖形化編輯器
 │  └─ app.py               # 狀態機、托盤圖示、音效、轉寫流程
 └─ models/                 # 由 download_model.py 自動建立（不納入 git）
    └─ sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/
@@ -100,6 +104,16 @@ python main.py --test-wav .\models\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-
 python main.py
 ```
 
+其他命令列選項：
+
+```powershell
+# 直接開啟錯字修正表圖形編輯器（不啟動托盤）
+python main.py --edit-hotwords
+
+# 不啟動托盤及麥克風，用測試音檔驗證模型
+python main.py --test-wav .\models\sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17\test_wavs\yue.wav
+```
+
 ## 設定說明（`config.json`）
 
 熱鍵可在托盤選單即時切換；其他設定修改後需退出並重新啟動程式。打包版的使用者設定及錯字表位於 `%LOCALAPPDATA%\CantoneseVoiceInput\`（首次啟動自動建立）。
@@ -119,6 +133,7 @@ python main.py
 | `sound_enabled` | `true` | 啟動時是否開啟提示音效。 |
 | `hotwords_enabled` | `true` | 啟動時是否開啟錯字修正。 |
 | `hotwords_file` | `"hotwords.json"` | 錯字修正表檔案路徑。 |
+| `input_device` | `""` | 麥克風名稱；空字串代表系統預設。一般可在托盤「麥克風」子選單更改，毋須手改。 |
 
 熱鍵（右 Alt 或所選 F 鍵）在程式運行期間會被攔截，不會傳到目前視窗，避免右 Alt 放開時啟動選單列而令貼上失效。左 Alt 不受影響；若同時按住左 Ctrl 再按右 Alt（AltGr 組合鍵），事件會照常放行，不會觸發錄音。
 
