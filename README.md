@@ -8,7 +8,7 @@
 
 到 **[Releases](https://github.com/zx12864/cantonese-voice-input/releases/latest)** 下載：
 
-- **`CantoneseVoiceInput.exe`**（約 197 MB）— 單一執行檔，雙擊即可使用
+- **`CantoneseVoiceInput.exe`**（約 200 MB）— 單一執行檔，雙擊即可使用
 - **`README-zh-HK.txt`** — 簡易文字版教學
 
 > 首次開啟時 Windows 可能出現藍色「Windows 已保護您的電腦」提示，按 **「其他資訊」→「仍要執行」** 即可。
