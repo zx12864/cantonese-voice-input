@@ -1,4 +1,4 @@
-"""Windows 離線廣東話語音輸入法：主程式入口。
+"""離線廣東話語音輸入法：Windows 及 macOS 主程式入口。
 
 使用方式：
     python main.py
@@ -13,12 +13,18 @@ from __future__ import annotations
 import argparse
 import ctypes
 import logging
+import os
 import sys
 import time
 import wave
 from pathlib import Path
 
 import numpy as np
+
+try:
+    import fcntl
+except ImportError:  # Windows 沒有 fcntl
+    fcntl = None  # type: ignore[assignment]
 
 from voice_input.app import AppController
 from voice_input.asr import AsrEngine, AsrError, ModelError
@@ -30,6 +36,7 @@ logger = logging.getLogger("cantonese_voice_input")
 
 _MUTEX_NAME = "Local\\CantoneseVoiceInputSingleton"
 _mutex_handle: int | None = None
+_instance_lock_file: object | None = None
 
 # PyInstaller --windowed 打包後沒有主控台，sys.stdout 為 None。
 _IS_WINDOWED = bool(getattr(sys, "frozen", False)) and sys.stdout is None
@@ -70,10 +77,30 @@ def _configure_logging() -> None:
 
 
 def _show_message(title: str, message: str, *, error: bool = True) -> None:
-    """視窗模式（雙擊 exe）下以對話框提示，否則只靠終端機輸出。"""
+    """視窗模式（雙擊 exe 或開啟 .app）下以對話框提示，否則只靠終端機輸出。"""
     if not _IS_WINDOWED:
         return
     suffix = f"\n\n詳細日誌：{_log_file_path()}" if error else ""
+    if sys.platform == "darwin":
+        try:
+            import subprocess
+
+            icon = "stop" if error else "note"
+            script = (
+                "on run argv\n"
+                "display dialog (item 2 of argv) with title (item 1 of argv) "
+                f'buttons {{"確定"}} default button 1 with icon {icon}\n'
+                "end run"
+            )
+            subprocess.run(
+                ["osascript", "-e", script, title, f"{message}{suffix}"],
+                check=False,
+                capture_output=True,
+                timeout=120,
+            )
+        except Exception:
+            pass
+        return
     try:
         icon = 0x10 if error else 0x40  # MB_ICONERROR / MB_ICONINFORMATION
         ctypes.windll.user32.MessageBoxW(None, f"{message}{suffix}", title, icon)
@@ -82,8 +109,27 @@ def _show_message(title: str, message: str, *, error: bool = True) -> None:
 
 
 def _acquire_single_instance() -> bool:
-    """以 Windows 具名 Mutex 防止同時啟動多個托盤實例。"""
-    global _mutex_handle
+    """防止同時啟動多個托盤實例（Windows 用 Mutex，macOS 用檔案鎖）。"""
+    global _mutex_handle, _instance_lock_file
+    if sys.platform == "darwin" and fcntl is not None:
+        lock_file = None
+        try:
+            USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            lock_file = (USER_DATA_DIR / ".instance.lock").open("a+", encoding="utf-8")
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if lock_file is not None:
+                lock_file.close()
+            return False
+        except OSError as exc:
+            logger.warning("無法建立單一實例檔案鎖，繼續啟動：%s", exc)
+            return True
+        lock_file.seek(0)
+        lock_file.truncate()
+        lock_file.write(str(os.getpid()))
+        lock_file.flush()
+        _instance_lock_file = lock_file
+        return True
     if sys.platform != "win32":
         return True
 
@@ -107,7 +153,14 @@ def _acquire_single_instance() -> bool:
 
 
 def _release_single_instance() -> None:
-    global _mutex_handle
+    global _mutex_handle, _instance_lock_file
+    if _instance_lock_file is not None and fcntl is not None:
+        try:
+            fcntl.flock(_instance_lock_file.fileno(), fcntl.LOCK_UN)  # type: ignore[union-attr]
+            _instance_lock_file.close()  # type: ignore[union-attr]
+        except OSError:
+            pass
+        _instance_lock_file = None
     if _mutex_handle is None or sys.platform != "win32":
         return
     from ctypes import wintypes
@@ -188,7 +241,7 @@ def _run_test_wav(config: AppConfig, wav_path: Path) -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Windows 離線廣東話語音輸入法（sherpa-onnx SenseVoiceSmall int8，純 CPU）",
+        description="離線廣東話語音輸入法（Windows／macOS；sherpa-onnx SenseVoiceSmall int8，純 CPU）",
     )
     parser.add_argument(
         "--config",
@@ -232,13 +285,19 @@ def main(argv: list[str] | None = None) -> int:
         return _run_test_wav(config, args.test_wav)
 
     if not _acquire_single_instance():
+        tray_location = (
+            "右上角選單列"
+            if sys.platform == "darwin"
+            else "右下角系統托盤（可能收在「^」內）"
+        )
         logger.error(
-            "程式已在執行中（請檢查右下角系統托盤圖示）。若要強制重開，請先從托盤選單退出。"
+            "程式已在執行中（請檢查%s圖示）。若要強制重開，請先從托盤選單退出。",
+            tray_location,
         )
         _show_message(
             "廣東話語音輸入",
-            "程式已在執行中，請查看右下角系統托盤圖示（可能收在「^」內）。\n"
-            "若要重新啟動，請先右鍵托盤圖示選「退出」。",
+            f"程式已在執行中，請查看{tray_location}的麥克風圖示。\n"
+            "若要重新啟動，請先從托盤選單選「退出」。",
             error=False,
         )
         return 4
@@ -261,6 +320,12 @@ def main(argv: list[str] | None = None) -> int:
             return 3
 
         ok = controller.run()
+        if not ok:
+            logger.error("程式未能啟動：%s", controller.fatal_error or "未知錯誤")
+            _show_message(
+                "廣東話語音輸入 - 啟動失敗",
+                f"啟動失敗：{controller.fatal_error or '請查看日誌以了解詳情。'}",
+            )
     except KeyboardInterrupt:
         logger.info("收到中斷訊號，正在退出…")
         ok = True

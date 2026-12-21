@@ -6,22 +6,34 @@
 
 系統需求
 --------
-- Windows 10 或 Windows 11
+- Windows 10／11，或 macOS（Apple Silicon 或 Intel）
 - 可用的麥克風（系統預設輸入裝置）
-- 不需要安裝 Python 或其他軟件
+- 下載的 exe／建置好的 .app 不需要安裝 Python 或其他軟件
+
+
+平台差異
+--------
+Windows：預設熱鍵右 Alt、Ctrl+V 貼上、圖示在右下角工作列；
+         設定及錯字表在 %LOCALAPPDATA%\CantoneseVoiceInput。
+macOS：  預設熱鍵右 Option（⌥）、Cmd+V 貼上、圖示在右上角選單列；
+         設定及錯字表在 ~/Library/Application Support/CantoneseVoiceInput。
 
 
 快速開始
 --------
-1. 雙擊 CantoneseVoiceInput.exe。
-   首次啟動需時約 5–10 秒，之後工作列右下角會出現藍色麥克風圖示。
-   （Windows 11 可能把圖示收在「^」隱藏區域，請展開查看。）
+1. Windows 雙擊 CantoneseVoiceInput.exe；macOS 開啟 CantoneseVoiceInput.app
+   （由源碼執行則雙擊 啟動語音輸入.command）。
+   首次啟動需時約 5–10 秒，之後 Windows 工作列右下角或 macOS 右上角選單列
+   會出現藍色麥克風圖示。（Windows 11 可能把圖示收在「^」隱藏區域，請展開查看。）
+   macOS 首次使用要到「系統設定 → 隱私權與安全性」允許麥克風及輔助使用；
+   由源碼執行時，權限要授予 Terminal／Python（詳見常見問題）。
 
 2. 用滑鼠點一下要輸入文字的位置，例如記事本、Word、瀏覽器輸入框或聊天視窗。
 
-3. 按住鍵盤右邊的 Alt 不放，托盤圖示轉為紅色並聽到「叮」一聲，開始說話。
+3. 按住熱鍵（Windows：右 Alt；macOS：右 Option）不放，
+   托盤圖示轉為紅色並聽到提示音，開始說話。
 
-4. 說完放開右邊的 Alt。圖示轉為橙色，程式正在辨識；
+4. 說完放開熱鍵。圖示轉為橙色，程式正在辨識；
    完成後圖示回復藍色並聽到提示音，文字會自動貼上到游標位置。
 
 5. 按住時間少於 0.4 秒會自動忽略，不會輸入文字。
@@ -34,14 +46,18 @@
 橙色 ＝ 轉寫中（正在辨識）
 
 
-右鍵托盤選單
-------------
+托盤選單
+--------
+Windows 右鍵點擊右下角圖示；macOS 點擊右上角選單列圖示。
+
 狀態：待命
     顯示目前狀態。
 
 熱鍵：按住「右 Alt」說話
-    將滑鼠移到這一項，右邊會彈出子選單，可選「右 Alt」或「F1」–「F12」。
+    將滑鼠移到這一項，右邊會彈出子選單，可選「右 Alt／右 Option」或「F1」–「F12」。
     選完即時生效，並會自動記住，下次開啟不用再設定。
+    macOS 如把 F1–F12 設定為媒體鍵，選用 F 鍵時請按 Fn + 該鍵，
+    或在「系統設定 → 鍵盤」開啟「將 F1、F2 等鍵用作標準功能鍵」。
 
 麥克風：系統預設
     將滑鼠移到這一項，右邊會彈出子選單，可選「系統預設」或列出的麥克風。
@@ -57,7 +73,7 @@
     開啟圖形化編輯視窗，可以新增、修改、刪除錯字規則（詳見下一節）。
 
 開機自動啟動
-    勾選後，下次開機自動啟動並常駐右下角；取消勾選即關閉。
+    勾選後，下次開機（macOS 為下次登入）自動啟動並常駐；取消勾選即關閉。
 
 退出
     關閉程式並移除托盤圖示。下次要再用，再雙擊 exe 即可。
@@ -65,14 +81,17 @@
 
 自訂錯字修正表
 --------------
-右鍵托盤圖示 →「編輯錯字修正表…」，在視窗內：
+從托盤選單選「編輯錯字修正表…」，在視窗內：
 1. 下方「錯字」填模型常出錯的寫法（例如：深水埔）。
 2. 「正確寫法」填想顯示的文字（例如：深水埗）。
 3. 按「新增／更新」。選取列表中的項目可載入修改，按「刪除選取項目」可移除。
 4. 按「儲存」，約 1 秒後自動生效，毋須重開程式。
 
-檔案位置：%LOCALAPPDATA%\CantoneseVoiceInput\hotwords.json
-（進階用戶也可以用記事本直接修改，儲存後同樣會自動生效。）
+檔案位置：
+  Windows 打包版：%LOCALAPPDATA%\CantoneseVoiceInput\hotwords.json
+  macOS .app：~/Library/Application Support/CantoneseVoiceInput/hotwords.json
+  由源碼執行：專案資料夾內的 hotwords.json
+（進階用戶也可以用任何文字編輯器直接修改，儲存後同樣會自動生效。）
 
 - 填簡體或繁體都可以，程式會先轉成香港繁體再比對。
 - 較長的詞會優先替換。
@@ -81,38 +100,55 @@
 
 設定檔案
 --------
-檔案位置：%LOCALAPPDATA%\CantoneseVoiceInput\config.json
+檔案位置：
+  Windows 打包版：%LOCALAPPDATA%\CantoneseVoiceInput\config.json
+  macOS .app：~/Library/Application Support/CantoneseVoiceInput/config.json
+  由源碼執行：專案資料夾內的 config.json
 第一次啟動時自動建立。一般使用不需要修改；熱鍵可直接在托盤選單更改。
-如要改其他設定（例如語言、執行緒數），可用記事本修改後，
-先從托盤選「退出」，再重新雙擊 exe。
+如要改其他設定（例如語言、執行緒數），可用文字編輯器修改後，
+先從托盤選「退出」，再重新開啟程式。
 
 
 常見問題
 --------
-問：按右 Alt 沒有反應？
+問：Windows 按右 Alt 沒有反應？
 答：確認托盤有麥克風圖示、圖示是藍色，並確認已用滑鼠點中要輸入文字的視窗。
     如目標程式以管理員身分執行（例如部分系統工具），一般權限程式會被 Windows
     阻擋；請右鍵 exe 選「以管理員身分執行」。
 
+問：macOS 按右 Option 沒有反應？
+答：確認右上角選單列有藍色麥克風圖示，並已點中要輸入文字的視窗。
+    到「系統設定 → 隱私權與安全性 → 輔助使用」開啟 CantoneseVoiceInput.app；
+    如仍不行，亦在「輸入監控」開啟它，然後重新啟動程式。
+    由源碼執行時，要授權給 Terminal／Python 或目前使用的終端機，
+    改完權限後同樣要重開。
+
 問：電腦有多個麥克風，怎樣選擇？
-答：右鍵托盤圖示 →「麥克風」→ 選要用的麥克風即可，會自動記住。
+答：托盤選單 →「麥克風」→ 選要用的麥克風即可，會自動記住。
 
 問：想開機自動啟動？
-答：右鍵托盤圖示 → 勾選「開機自動啟動」。
+答：托盤選單 → 勾選「開機自動啟動」。
 
 問：說話後沒有文字貼上？
 答：圖示轉回藍色代表已辨識完成。如目標視窗權限較高，可能無法自動貼上；
-    詳情可查看日誌檔：%LOCALAPPDATA%\CantoneseVoiceInput\app.log
-    或確認麥克風已在 Windows「設定 → 隱私權與安全性 → 麥克風」允許桌面程式使用。
+    Windows 日誌：%LOCALAPPDATA%\CantoneseVoiceInput\app.log；
+    請確認麥克風已在 Windows「設定 → 隱私權與安全性 → 麥克風」允許桌面程式使用。
+    macOS 請確認「麥克風」及「輔助使用」已允許本程式；.app 日誌在
+    ~/Library/Application Support/CantoneseVoiceInput/app.log；
+    由源碼執行時，訊息會顯示於終端機（或啟動語音輸入.command 的 Terminal 視窗）。
 
 問：為何雙擊兩次無反應？
 答：程式只允許同時執行一個。第二次雙擊會提示「程式已在執行中」，
-    請查看右下角托盤圖示（或「^」隱藏區域）。
+    請查看托盤圖示（Windows 在右下角或「^」隱藏區域；macOS 在右上角選單列）。
 
 問：如何完全移除？
-答：先從托盤選「退出」，刪除 CantoneseVoiceInput.exe。
-    如需一併清除設定及錯字表，可刪除資料夾
-    %LOCALAPPDATA%\CantoneseVoiceInput。
+答：先從托盤選「退出」。
+    Windows：刪除 CantoneseVoiceInput.exe；如需一併清除設定及錯字表，
+             可刪除資料夾 %LOCALAPPDATA%\CantoneseVoiceInput。
+    macOS： 把 CantoneseVoiceInput.app 移到垃圾桶，按需要刪除
+             ~/Library/Application Support/CantoneseVoiceInput；如曾開啟自動啟動，
+             亦刪除 ~/Library/LaunchAgents/com.cantonesevoiceinput.plist。
+    由源碼執行：刪除專案內的 .venv、models 及按需要的設定、錯字表與日誌檔。
 
 
 私隱

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 
@@ -20,7 +21,7 @@ class ClipboardError(Exception):
 
 
 class ClipboardPaster:
-    """把文字送入剪貼簿 → 模擬 Ctrl+V → 延遲後還原原本的剪貼簿文字。"""
+    """把文字送入剪貼簿 → 模擬 Ctrl+V／Cmd+V → 延遲後還原剪貼簿文字。"""
 
     def __init__(self, paste_delay_ms: int = 150) -> None:
         self._delay_seconds = max(0, paste_delay_ms) / 1000.0
@@ -51,9 +52,27 @@ class ClipboardPaster:
                 time.sleep(_RETRY_DELAY_SECONDS)
         raise ClipboardError(f"無法寫入剪貼簿：{last_error}")
 
-    def _send_ctrl_v(self) -> None:
-        """透過 pynput 模擬 Ctrl+V；以 with 區塊確保 Ctrl 一定會放開。"""
-        with self._keyboard.pressed(Key.ctrl):
+    @staticmethod
+    def _require_macos_accessibility() -> None:
+        """macOS 未授予「輔助使用」時，pynput 送出的按鍵會被系統忽略。"""
+        if sys.platform != "darwin":
+            return
+        try:
+            from ApplicationServices import AXIsProcessTrusted
+        except ImportError:
+            return
+        if not AXIsProcessTrusted():
+            raise ClipboardError(
+                "macOS 未授予「輔助使用」權限，無法自動貼上。請到"
+                "「系統設定 → 隱私權與安全性 → 輔助使用」開啟本程式"
+                "（由源碼執行時為終端機或 Python），然後重新啟動。"
+            )
+
+    def _send_paste_shortcut(self) -> None:
+        """透過 pynput 模擬 Cmd+V（macOS）或 Ctrl+V（Windows）。"""
+        modifier = Key.cmd if sys.platform == "darwin" else Key.ctrl
+        # 以 with 區塊確保修飾鍵一定會放開。
+        with self._keyboard.pressed(modifier):
             self._keyboard.press("v")
             time.sleep(0.01)
             self._keyboard.release("v")
@@ -64,13 +83,14 @@ class ClipboardPaster:
             return
 
         with self._lock:
+            self._require_macos_accessibility()
             old_text = self._read_clipboard()
             self._write_clipboard(text)
             try:
                 try:
-                    self._send_ctrl_v()
+                    self._send_paste_shortcut()
                 except Exception as exc:
-                    raise ClipboardError(f"無法模擬 Ctrl+V：{exc}") from exc
+                    raise ClipboardError(f"無法模擬貼上快捷鍵：{exc}") from exc
                 # 等待目標應用程式完成貼上，再還原使用者原本的剪貼簿內容。
                 if self._delay_seconds > 0:
                     time.sleep(self._delay_seconds)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import sys
 import tarfile
@@ -201,9 +202,11 @@ def _print_success(model_dir: Path) -> None:
     print(f"  {model_dir}")
     print("\n下一步：")
     print("  1. 測試模型（不需麥克風）：")
+    wav_path = model_dir / "test_wavs" / "yue.wav"
+    display_path = str(wav_path) if os.name == "nt" else shlex.quote(str(wav_path))
     print(
         "     python main.py --test-wav "
-        f".\\models\\{MODEL_NAME}\\test_wavs\\yue.wav"
+        f"{display_path}"
     )
     print("  2. 啟動語音輸入：")
     print("     python main.py")

@@ -16,13 +16,18 @@ def _runtime_dirs() -> tuple[Path, Path, Path]:
 
     原始碼執行時三者皆為專案根目錄；PyInstaller 打包後，
     程式位於 exe 所在位置，內嵌資源在 sys._MEIPASS，
-    使用者可編輯的設定及錯字表放在 %LOCALAPPDATA%\\CantoneseVoiceInput。
+    使用者可編輯的設定及錯字表在 Windows 放在
+    %LOCALAPPDATA%\\CantoneseVoiceInput，macOS 則放在
+    ~/Library/Application Support/CantoneseVoiceInput。
     """
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         bundle_dir = Path(getattr(sys, "_MEIPASS", exe_dir)).resolve()
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
-        user_data_dir = Path(base) / "CantoneseVoiceInput"
+        if sys.platform == "darwin":
+            user_data_dir = Path.home() / "Library" / "Application Support" / "CantoneseVoiceInput"
+        else:
+            base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+            user_data_dir = Path(base) / "CantoneseVoiceInput"
         return exe_dir, bundle_dir, user_data_dir
     project_dir = Path(__file__).resolve().parent.parent
     return project_dir, project_dir, project_dir

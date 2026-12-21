@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
 import threading
 import time
 from enum import Enum
+from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import pystray
@@ -13,7 +17,7 @@ from PIL import Image, ImageDraw
 
 try:
     import winsound
-except ImportError:  # 僅 Windows 提供；非 Windows 平台會自動停用音效
+except ImportError:  # 僅 Windows 提供；macOS 改用系統音效檔
     winsound = None  # type: ignore[assignment]
 
 from . import autostart
@@ -21,17 +25,16 @@ from .asr import AsrEngine, AsrError
 from .audio import AudioError, AudioRecorder, list_input_devices
 from .clipboard import ClipboardError, ClipboardPaster
 from .config import AppConfig, save_setting
-from .hotkey import HotkeyError, HotkeyListener
+from .hotkey import (
+    HOTKEY_CHOICES,
+    HotkeyError,
+    HotkeyListener,
+    hotkey_display_name,
+)
 from .hotwords_editor import open_editor
 from .text import HotwordsError, TextProcessor
 
 logger = logging.getLogger(__name__)
-
-_HOTKEY_CHOICES = ("right alt",) + tuple(f"f{i}" for i in range(1, 13))
-
-
-def _hotkey_label(hotkey: str) -> str:
-    return "右 Alt" if hotkey == "right alt" else hotkey.upper()
 
 
 class AppState(Enum):
@@ -51,6 +54,13 @@ _BEEP_PARAMS = {
     "done": (660, 80),    # 上屏完成
     "short": (440, 60),   # 錄音過短，忽略
     "error": (300, 180),  # 發生錯誤
+}
+
+_MAC_SOUND_FILES = {
+    "start": "/System/Library/Sounds/Tink.aiff",
+    "done": "/System/Library/Sounds/Glass.aiff",
+    "short": "/System/Library/Sounds/Pop.aiff",
+    "error": "/System/Library/Sounds/Basso.aiff",
 }
 
 
@@ -123,7 +133,12 @@ class AppController:
         except Exception:
             self._autostart_enabled = False
         self._editor_thread: threading.Thread | None = None
+        self._editor_process: subprocess.Popen[bytes] | None = None
         self._tray = self._build_tray()
+
+    @property
+    def fatal_error(self) -> str | None:
+        return self._fatal_error
 
     # ------------------------------------------------------------------
     # 托盤介面
@@ -136,7 +151,7 @@ class AppController:
             self._change_hotkey(key)
 
         return pystray.MenuItem(
-            _hotkey_label(key),
+            hotkey_display_name(key),
             handler,
             checked=lambda item, key=key: self._hotkey.hotkey_name == key,
             radio=True,
@@ -154,7 +169,7 @@ class AppController:
         )
 
     def _build_tray(self) -> pystray.Icon:
-        hotkey_menu = pystray.Menu(*[self._hotkey_menu_item(key) for key in _HOTKEY_CHOICES])
+        hotkey_menu = pystray.Menu(*[self._hotkey_menu_item(key) for key in HOTKEY_CHOICES])
 
         microphone_items = [self._microphone_menu_item("", "系統預設")]
         seen_labels: set[str] = set()
@@ -211,7 +226,25 @@ class AppController:
         with self._state_lock:
             return self._state
 
+    def _on_main_thread(self, callback: Callable[..., None], *args: object) -> None:
+        """macOS 的 AppKit 控制項只在主執行緒操作；其他平台直接呼叫。"""
+        if sys.platform == "darwin" and threading.current_thread() is not threading.main_thread():
+            try:
+                from PyObjCTools import AppHelper
+
+                AppHelper.callAfter(callback, *args)
+                return
+            except Exception:
+                logger.debug("無法排程到主執行緒，改為直接執行。", exc_info=True)
+        callback(*args)
+
     def _refresh_tray(self) -> None:
+        icon = self._tray
+        if icon is None:
+            return
+        self._on_main_thread(self._apply_tray_refresh)
+
+    def _apply_tray_refresh(self) -> None:
         icon = self._tray
         if icon is None:
             return
@@ -225,6 +258,12 @@ class AppController:
             logger.debug("更新托盤狀態時發生錯誤。", exc_info=True)
 
     def _refresh_menu(self) -> None:
+        icon = self._tray
+        if icon is None:
+            return
+        self._on_main_thread(self._apply_menu_refresh)
+
+    def _apply_menu_refresh(self) -> None:
         icon = self._tray
         if icon is None:
             return
@@ -310,9 +349,33 @@ class AppController:
         self._notify("開機自動啟動", "已開啟，下次開機自動常駐。" if target else "已關閉。")
 
     def _open_hotwords_editor(self, icon: object, item: object) -> None:
+        if sys.platform == "darwin":
+            # macOS 的 Tk 必須在主執行緒建立視窗；以獨立程序開啟可避免與
+            # AppKit 選單迴圈及 pystray 的執行緒衝突。
+            process = self._editor_process
+            if process is not None and process.poll() is None:
+                self._notify("錯字修正表", "編輯器已經開啟，請在 Dock 查看該視窗。")
+                return
+            config_path = self._config.config_path
+            if getattr(sys, "frozen", False):
+                command = [sys.executable]
+            else:
+                command = [sys.executable, str(Path(__file__).resolve().parent.parent / "main.py")]
+            if config_path is not None:
+                command.extend(["--config", str(config_path)])
+            command.append("--edit-hotwords")
+            try:
+                self._editor_process = subprocess.Popen(command)
+            except OSError as exc:
+                logger.error("無法開啟錯字修正表編輯器：%s", exc)
+                self._notify("無法開啟編輯器", str(exc))
+                return
+            logger.info("已開啟錯字修正表編輯器：%s", self._config.hotwords_file)
+            return
+
         thread = self._editor_thread
         if thread is not None and thread.is_alive():
-            self._notify("錯字修正表", "編輯器已經開啟，請在工作列查看該視窗。")
+            self._notify("錯字修正表", "編輯器已經開啟，請在 Dock／工作列查看該視窗。")
             return
         path = self._config.hotwords_file
         self._editor_thread = open_editor(path)
@@ -358,7 +421,9 @@ class AppController:
     def _on_tray_ready(self, icon: pystray.Icon) -> None:
         """pystray 在圖示就緒後呼叫此函式（於獨立執行緒）。"""
         try:
-            icon.visible = True
+            self._on_main_thread(self._show_tray_icon, icon)
+            if self._fatal_error is not None:
+                return
             self._refresh_tray()
             self._hotkey.start()
             logger.info(
@@ -377,25 +442,52 @@ class AppController:
             self._notify("啟動失敗", str(exc))
             self.shutdown()
 
+    def _show_tray_icon(self, icon: pystray.Icon) -> None:
+        try:
+            icon.visible = True
+            self._apply_tray_refresh()
+        except Exception as exc:
+            self._fatal_error = str(exc)
+            logger.error("顯示選單列圖示失敗：%s", exc)
+            self._notify("啟動失敗", str(exc))
+            self.shutdown()
+
     # ------------------------------------------------------------------
     # 音效與狀態
     # ------------------------------------------------------------------
     def _beep(self, kind: str) -> None:
         """以背景執行緒播放簡短提示音，不阻塞錄音或轉寫。"""
-        if not self._sound_enabled or winsound is None:
+        if not self._sound_enabled:
             return
-        frequency, duration = _BEEP_PARAMS[kind]
+        if winsound is not None:
+            frequency, duration = _BEEP_PARAMS[kind]
 
-        def play() -> None:
-            try:
-                winsound.Beep(frequency, duration)
-            except Exception:
-                pass
+            def play() -> None:
+                try:
+                    winsound.Beep(frequency, duration)
+                except Exception:
+                    pass
 
+        elif sys.platform == "darwin":
+            sound_file = _MAC_SOUND_FILES[kind]
+
+            def play() -> None:
+                try:
+                    subprocess.run(
+                        ["/usr/bin/afplay", sound_file],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    pass
+
+        else:
+            return
         threading.Thread(target=play, daemon=True, name="beep").start()
 
     # ------------------------------------------------------------------
-    # 全域熱鍵回呼（Pynput 監聽執行緒）
+    # 全域熱鍵回呼（由後端的派發執行緒呼叫）
     # ------------------------------------------------------------------
     def _on_hotkey_press(self) -> None:
         error: AudioError | None = None
@@ -550,9 +642,19 @@ class AppController:
             self._recorder.close()
         except Exception:
             logger.exception("關閉麥克風時發生錯誤。")
-        icon = self._tray
-        if icon is not None:
+        process = self._editor_process
+        if process is not None and process.poll() is None:
             try:
-                icon.stop()
-            except Exception:
-                logger.debug("關閉托盤時發生提示。", exc_info=True)
+                process.terminate()
+            except OSError:
+                pass
+        self._on_main_thread(self._stop_tray)
+
+    def _stop_tray(self) -> None:
+        icon = self._tray
+        if icon is None:
+            return
+        try:
+            icon.stop()
+        except Exception:
+            logger.debug("關閉托盤時發生提示。", exc_info=True)

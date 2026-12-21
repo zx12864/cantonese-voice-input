@@ -16,7 +16,7 @@ class AudioError(Exception):
 
 
 def list_input_devices() -> list[tuple[int, str]]:
-    """列出可選的輸入裝置（每個裝置一次，優先使用 MME 音效 API 避免重複）。"""
+    """列出可選的輸入裝置（優先使用 Windows MME 避免重複；macOS 用 Core Audio）。"""
     try:
         devices = sd.query_devices()
         hostapis = sd.query_hostapis()

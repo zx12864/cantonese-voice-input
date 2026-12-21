@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -14,8 +15,9 @@ from tkinter import messagebox, ttk
 
 logger = logging.getLogger(__name__)
 
-_FONT = ("Microsoft JhengHei UI", 10)
-_FONT_TITLE = ("Microsoft JhengHei UI", 11, "bold")
+_FONT_FAMILY = "PingFang HK" if sys.platform == "darwin" else "Microsoft JhengHei UI"
+_FONT = (_FONT_FAMILY, 12 if sys.platform == "darwin" else 10)
+_FONT_TITLE = (_FONT_FAMILY, 13 if sys.platform == "darwin" else 11, "bold")
 
 
 def _load_file(path: Path) -> tuple[dict[str, str], dict[str, object]]:
@@ -125,7 +127,16 @@ class _EditorWindow:
         try:
             self._root.lift()
             self._root.focus_force()
+            if sys.platform == "darwin":
+                self._root.attributes("-topmost", True)
+                self._root.after(250, self._release_topmost)
             self._entry_wrong.focus_set()
+        except tk.TclError:
+            pass
+
+    def _release_topmost(self) -> None:
+        try:
+            self._root.attributes("-topmost", False)
         except tk.TclError:
             pass
 

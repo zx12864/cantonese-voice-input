@@ -7,7 +7,11 @@ opencc-python-reimplemented>=0.1.7
 # 系統托盤圖示
 pystray>=0.19.5
 Pillow>=10.0.0
-# 全域熱鍵、模擬 Ctrl+V
+# 全域熱鍵、模擬 Ctrl+V（Windows）／Cmd+V（macOS）
 pynput>=1.7.6
 # 剪貼簿讀寫
 pyperclip>=1.9.0
+# macOS 選單列圖示、全域熱鍵及合成按鍵（Windows 會自動略過）
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
+pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
+pyobjc-framework-ApplicationServices>=10.0; sys_platform == "darwin"
