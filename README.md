@@ -132,3 +132,8 @@ macOS 如把 F1–F12 設定為媒體鍵，選用 F 鍵作熱鍵時請按 `Fn`�
 
 開發者文件（從源碼執行、安裝依賴、重新打包 exe／macOS `.app` 等）請見 [DEVELOPMENT.md](DEVELOPMENT.md)。
 純文字簡易教學見 [使用說明.txt](使用說明.txt)。
+
+## 鳴謝
+
+- [@dev1virtuoso](https://github.com/dev1virtuoso)：貢獻 macOS 支援（熱鍵、開機自動啟動、設定路徑、錯字編輯器等平台整合），並提供 macOS `.app` 建置。
+- 語音識別使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 及 SenseVoiceSmall 模型。
