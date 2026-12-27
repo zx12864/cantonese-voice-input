@@ -221,14 +221,23 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
 
 def save_setting(config_path: Path, key: str, value: Any) -> None:
-    """只更新設定檔內指定欄位，保留其餘設定不變。"""
+    """只更新設定檔內指定欄位，保留其餘設定不變；以暫存檔原子替換避免寫壞。"""
     raw_text = config_path.read_text(encoding="utf-8-sig")
     data = json.loads(raw_text)
     if not isinstance(data, dict):
         raise ConfigError("config.json 的最外層必須是 JSON 物件。")
     data[key] = value
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    temp = config_path.with_name(config_path.name + ".tmp")
+    try:
+        temp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temp, config_path)
+    except Exception:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise

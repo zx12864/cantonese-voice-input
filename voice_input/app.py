@@ -38,12 +38,14 @@ logger = logging.getLogger(__name__)
 
 
 class AppState(Enum):
+    LOADING = "載入中"
     IDLE = "待命"
     RECORDING = "錄音中"
     PROCESSING = "轉寫中"
 
 
 _ICON_COLORS = {
+    AppState.LOADING: (107, 114, 128, 255),  # 灰色：載入模型中
     AppState.IDLE: (37, 99, 235, 255),       # 藍色：待命
     AppState.RECORDING: (220, 38, 38, 255),  # 紅色：錄音中
     AppState.PROCESSING: (217, 119, 6, 255), # 橙色：轉寫中
@@ -86,7 +88,7 @@ class AppController:
 
     def __init__(self, config: AppConfig) -> None:
         self._config = config
-        self._state = AppState.IDLE
+        self._state = AppState.LOADING
         self._state_lock = threading.Lock()
         self._tray_lock = threading.Lock()
         self._shutting_down = False
@@ -98,7 +100,8 @@ class AppController:
             state: _create_icon_image(color) for state, color in _ICON_COLORS.items()
         }
 
-        # 先驗證 OpenCC 設定及熱鍵名稱，再載入模型，避免設定錯誤時浪費載入時間。
+        # 先驗證 OpenCC 設定及熱鍵名稱；模型在托盤顯示後才於背景載入，
+        # 避免啟動時要等 5–10 秒才見到圖示。
         self._processor = TextProcessor(config.opencc_config, config.hotwords_file)
         self._hotkey = HotkeyListener(
             config.hotkey,
@@ -107,18 +110,10 @@ class AppController:
         )
         self._watch_stop = threading.Event()
         self._watch_thread: threading.Thread | None = None
+        self._max_record_timer: threading.Timer | None = None
+        self._loader_thread: threading.Thread | None = None
         self._last_hotwords_signature = self._hotwords_signature()
-
-        # 若模型缺失會拋出 ModelError，由 main.py 顯示下載指引。
-        logger.info("正在載入 SenseVoiceSmall（int8，CPU，%d 執行緒）…", config.num_threads)
-        self._asr = AsrEngine(
-            model_dir=config.model_dir,
-            language=config.language,
-            use_itn=config.use_itn,
-            num_threads=config.num_threads,
-            sample_rate=config.sample_rate,
-        )
-        logger.info("模型載入完成。")
+        self._asr: AsrEngine | None = None
 
         self._recorder = AudioRecorder(
             config.sample_rate,
@@ -144,6 +139,8 @@ class AppController:
     # 托盤介面
     # ------------------------------------------------------------------
     def _tooltip(self, state: AppState) -> str:
+        if state is AppState.LOADING:
+            return "廣東話語音輸入｜正在載入語音模型…"
         return f"廣東話語音輸入｜{state.value}（按住「{self._hotkey.display_name}」說話）"
 
     def _hotkey_menu_item(self, key: str) -> pystray.MenuItem:
@@ -217,8 +214,8 @@ class AppController:
         )
         return pystray.Icon(
             "cantonese_voice_input",
-            self._icon_images[AppState.IDLE],
-            self._tooltip(AppState.IDLE),
+            self._icon_images[AppState.LOADING],
+            self._tooltip(AppState.LOADING),
             menu,
         )
 
@@ -425,22 +422,81 @@ class AppController:
             if self._fatal_error is not None:
                 return
             self._refresh_tray()
-            self._hotkey.start()
-            logger.info(
-                "全域熱鍵已註冊：按住「%s」說話，放開後自動轉寫及貼上。",
-                self._hotkey.display_name,
+            # 立即顯示灰色「載入中」圖示，模型於背景載入完成後才註冊熱鍵。
+            self._loader_thread = threading.Thread(
+                target=self._load_engine,
+                name="engine-loader",
+                daemon=True,
             )
-            if self._processor.hotword_error:
-                self._notify(
-                    "錯字修正載入失敗",
-                    f"已停用錯字修正：{self._processor.hotword_error}",
-                )
-            self._start_hotwords_watcher()
+            self._loader_thread.start()
+        except Exception as exc:
+            self._fatal_error = str(exc)
+            logger.error("顯示托盤圖示失敗：%s", exc)
+            self._notify("啟動失敗", str(exc))
+            self.shutdown()
+
+    def _load_engine(self) -> None:
+        """背景載入語音模型並預熱；成功後轉為待命及註冊全域熱鍵。"""
+        config = self._config
+        logger.info("正在載入 SenseVoiceSmall（int8，CPU，%d 執行緒）…", config.num_threads)
+        try:
+            asr = AsrEngine(
+                model_dir=config.model_dir,
+                language=config.language,
+                use_itn=config.use_itn,
+                num_threads=config.num_threads,
+                sample_rate=config.sample_rate,
+            )
+        except Exception as exc:
+            if self._shutting_down:
+                return
+            self._fatal_error = str(exc)
+            logger.error("載入語音模型失敗：%s", exc)
+            self._notify("模型錯誤", str(exc))
+            self.shutdown()
+            return
+
+        if self._shutting_down:
+            return
+        logger.info("模型載入完成，正在預熱…")
+        # 以 0.5 秒靜音預熱，令第一次正式轉寫唔會特別慢。
+        try:
+            asr.transcribe(np.zeros(int(config.sample_rate * 0.5), dtype=np.float32))
+        except AsrError as exc:
+            logger.warning("模型預熱時發生錯誤（正式使用時會再嘗試）：%s", exc)
+
+        if self._shutting_down:
+            return
+        self._asr = asr
+        with self._state_lock:
+            if self._shutting_down:
+                return
+            self._state = AppState.IDLE
+        self._refresh_tray()
+        if self._shutting_down:
+            return
+        try:
+            self._hotkey.start()
         except Exception as exc:
             self._fatal_error = str(exc)
             logger.error("啟動全域熱鍵失敗：%s", exc)
             self._notify("啟動失敗", str(exc))
             self.shutdown()
+            return
+        if self._shutting_down:
+            # 載入期間剛剛收到退出指令：即時移除已註冊的熱鍵。
+            self._hotkey.stop()
+            return
+        logger.info(
+            "全域熱鍵已註冊：按住「%s」說話，放開後自動轉寫及貼上。",
+            self._hotkey.display_name,
+        )
+        if self._processor.hotword_error:
+            self._notify(
+                "錯字修正載入失敗",
+                f"已停用錯字修正：{self._processor.hotword_error}",
+            )
+        self._start_hotwords_watcher()
 
     def _show_tray_icon(self, icon: pystray.Icon) -> None:
         try:
@@ -491,6 +547,7 @@ class AppController:
     # ------------------------------------------------------------------
     def _on_hotkey_press(self) -> None:
         error: AudioError | None = None
+        previous_device = self._input_device_name
         with self._state_lock:
             if self._shutting_down or self._state is not AppState.IDLE:
                 # 正在轉寫或已在錄音時，忽略新的按下事件。
@@ -509,11 +566,53 @@ class AppController:
             self._refresh_tray()
             return
 
+        if self._recorder.device_name != previous_device:
+            self._handle_microphone_fallback(previous_device)
+
+        self._schedule_max_record_timer()
         logger.info("開始錄音…（放開「%s」結束）", self._hotkey.display_name)
         self._beep("start")
         self._refresh_tray()
 
+    def _handle_microphone_fallback(self, previous_device: str) -> None:
+        """所選麥克風已被拔除或停用時改用系統預設，更新介面和設定。"""
+        self._input_device_name = self._recorder.device_name
+        logger.info("麥克風「%s」不可用，已改用系統預設。", previous_device)
+        config_path = self._config.config_path
+        if config_path is not None:
+            try:
+                save_setting(config_path, "input_device", self._input_device_name)
+            except Exception as exc:
+                logger.error("儲存麥克風設定失敗：%s", exc)
+        self._notify("已改用系統預設麥克風", f"找不到「{previous_device}」，可能已拔除或停用。")
+        self._refresh_menu()
+
+    def _schedule_max_record_timer(self) -> None:
+        """到達最長錄音時間時自動停止並轉寫，避免音訊被靜靜截斷。"""
+        self._cancel_max_record_timer()
+        max_seconds = self._config.max_record_seconds
+        if max_seconds <= 0:
+            return
+        timer = threading.Timer(max_seconds, self._on_max_record_reached)
+        timer.daemon = True
+        timer.name = "max-record-timer"
+        self._max_record_timer = timer
+        timer.start()
+
+    def _cancel_max_record_timer(self) -> None:
+        timer = self._max_record_timer
+        self._max_record_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _on_max_record_reached(self) -> None:
+        self._finish_recording(auto_stopped=True)
+
     def _on_hotkey_release(self) -> None:
+        self._finish_recording(auto_stopped=False)
+
+    def _finish_recording(self, *, auto_stopped: bool) -> None:
+        self._cancel_max_record_timer()
         stop_error: Exception | None = None
         too_short = False
         duration = 0.0
@@ -553,6 +652,16 @@ class AppController:
             self._refresh_tray()
             return
 
+        if auto_stopped:
+            logger.warning(
+                "錄音已達上限 %.1f 秒，自動停止並開始轉寫。",
+                self._config.max_record_seconds,
+            )
+            self._notify(
+                "錄音已達上限",
+                f"已自動停止錄音並開始轉寫（上限 {self._config.max_record_seconds:g} 秒）。",
+            )
+
         logger.info("錄音結束（%.2f 秒），正在轉寫…", duration)
         self._refresh_tray()
         threading.Thread(
@@ -567,8 +676,11 @@ class AppController:
     # ------------------------------------------------------------------
     def _transcribe_and_paste(self, samples: np.ndarray) -> None:
         try:
+            asr = self._asr
+            if asr is None:
+                raise AsrError("語音模型尚未載入完成。")
             started_at = time.perf_counter()
-            raw_text = self._asr.transcribe(samples)
+            raw_text = asr.transcribe(samples)
             text = self._processor.clean(
                 raw_text,
                 apply_hotwords=self._hotwords_enabled,
@@ -579,7 +691,8 @@ class AppController:
                 logger.info("未識別到文字（耗時 %.2f 秒），已忽略。", elapsed)
                 return
 
-            logger.info("識別結果（耗時 %.2f 秒）：%s", elapsed, text)
+            # 為保私隱，日誌只記錄耗時及字數，不寫入辨識文字內容。
+            logger.info("識別完成（耗時 %.2f 秒，%d 字）。", elapsed, len(text))
             if self._shutting_down:
                 return
 
@@ -587,7 +700,7 @@ class AppController:
                 self._paster.paste_text(text)
             except ClipboardError as exc:
                 logger.error("自動貼上失敗：%s", exc)
-                logger.error("未能上屏的文字：%s", text)
+                logger.error("未能上屏的文字共 %d 字。", len(text))
                 self._beep("error")
                 self._notify("自動貼上失敗", f"{exc}\n文字：{text}")
             else:
@@ -629,6 +742,7 @@ class AppController:
             self._shutting_down = True
 
         logger.info("正在停止服務…")
+        self._cancel_max_record_timer()
         self._watch_stop.set()
         watcher = self._watch_thread
         self._watch_thread = None

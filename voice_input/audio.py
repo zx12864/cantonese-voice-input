@@ -170,12 +170,27 @@ class AudioRecorder:
         self._stream = stream
 
     def _ensure_stream(self) -> None:
-        """確保麥克風串流已開啟並在運行；失敗時拋出 AudioError。"""
+        """確保麥克風串流已開啟並在運行；所選麥克風不可用時改用系統預設。"""
         with self._stream_lock:
             if self._stream is not None and self._stream.active:
                 return
             if self._stream is not None:
                 self._close_stream_locked()
+            try:
+                self._open_stream_locked()
+                return
+            except AudioError as exc:
+                if self._device_index is None:
+                    raise
+                first_error = exc
+            # 所選麥克風可能已拔除或停用：改用系統預設，並清空名稱讓介面同步。
+            logger.warning(
+                "麥克風「%s」不可用，改用系統預設：%s",
+                self._input_device_name,
+                first_error,
+            )
+            self._device_index = None
+            self._input_device_name = ""
             self._open_stream_locked()
 
     def prepare(self) -> None:
