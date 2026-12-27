@@ -71,6 +71,8 @@ class TextProcessor:
     def __init__(self, opencc_config: str, hotwords_path: Path) -> None:
         self._hotwords_path = hotwords_path
         self._replacements: list[tuple[str, str]] = []
+        self._replacement_map: dict[str, str] = {}
+        self._replacement_pattern: re.Pattern[str] | None = None
         self.hotword_error: str | None = None
         try:
             self._converter = OpenCC(opencc_config)
@@ -91,6 +93,13 @@ class TextProcessor:
     def reload_hotwords(self) -> int:
         """重新載入熱詞檔；失敗時保留原有熱詞並拋出 HotwordsError。"""
         replacements = _load_replacements(self._hotwords_path, self._converter)
+        self._replacement_map = dict(replacements)
+        # 以單一 regex 一次過替換（長詞已排在前面），避免 A→B、B→C 連環替換。
+        self._replacement_pattern = (
+            re.compile("|".join(re.escape(wrong) for wrong, _ in replacements))
+            if replacements
+            else None
+        )
         self._replacements = replacements
         self.hotword_error = None
         return len(replacements)
@@ -99,10 +108,11 @@ class TextProcessor:
         """移除模型標籤 → 簡轉香港繁體 → 套用熱詞 → 去除首尾空白。"""
         cleaned = _MODEL_TAG_RE.sub("", text or "")
         cleaned = self._converter.convert(cleaned)
-        if apply_hotwords:
-            for wrong, right in self._replacements:
-                if wrong in cleaned:
-                    cleaned = cleaned.replace(wrong, right)
+        if apply_hotwords and self._replacement_pattern is not None:
+            cleaned = self._replacement_pattern.sub(
+                lambda match: self._replacement_map.get(match.group(0), match.group(0)),
+                cleaned,
+            )
         cleaned = cleaned.strip()
         # 靜音或雜訊有時會被模型輸出成「.」「。」等純標點，不應自動上屏。
         if cleaned and not any(char.isalnum() for char in cleaned):

@@ -47,6 +47,21 @@ def _log_file_path() -> Path:
     return USER_DATA_DIR / "app.log"
 
 
+_LOG_MAX_BYTES = 1_000_000
+
+
+def _rotate_log_if_needed(path: Path) -> None:
+    """日誌超過上限時改名為 app.log.1，只保留一份舊檔。"""
+    try:
+        if path.stat().st_size <= _LOG_MAX_BYTES:
+            return
+        backup = path.with_name(path.name + ".1")
+        backup.unlink(missing_ok=True)
+        path.replace(backup)
+    except OSError:
+        pass
+
+
 def _configure_logging() -> None:
     global _log_stream
     stream = sys.stdout
@@ -55,6 +70,7 @@ def _configure_logging() -> None:
         try:
             path = _log_file_path()
             path.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_log_if_needed(path)
             _log_stream = path.open("a", encoding="utf-8", buffering=1)
             sys.stdout = _log_stream  # type: ignore[assignment]
             if sys.stderr is None:
